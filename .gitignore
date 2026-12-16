@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Build & packaged binaries
+dist/
+build/
+*.spec
+*.exe
+
+# Experiment outputs
+*.csv
+*.log
