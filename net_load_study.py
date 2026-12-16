@@ -33,7 +33,8 @@ DISCOVERY_PORT = 19889
 DISCOVERY_MAGIC = "NETLOAD_STUDIO_V1"
 DEFAULT_TCP_CHUNK_KB = 128
 DEFAULT_UDP_PAYLOAD_BYTES = 1400
-SOCKET_BUF_SIZE = 4 * 1024 * 1024  # 4 MiB 内核缓冲（用于跑满 1G/2.5G/10G 局域网）
+MAX_DEVICES = 1024
+SOCKET_BUF_SIZE = 4 * 1024 * 1024  # 低并发下 4 MiB 内核缓冲（高并发自动降档防耗尽内核内存）
 
 UDP_TAG_UP = b"NLUP"
 UDP_TAG_DL = b"NLDL"
@@ -41,12 +42,38 @@ UDP_TAG_BI = b"NLBI"
 UDP_TAG_STOP = b"NLST"
 
 
-def _tune_socket_buffers(sock: socket.socket | None) -> None:
+def ensure_fd_limit(target_fds: int = 8192) -> int | None:
+    """在 Linux / macOS 下自动提高进程软文件描述符上限，确保 1024 并发连接不触发 Too many open files。"""
+    try:
+        import resource  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        desired = min(max(soft, target_fds), hard) if hard > 0 else max(soft, target_fds)
+        if desired > soft:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
+            return desired
+        return soft
+    except (OSError, ValueError):
+        return None
+
+
+def _socket_buf_for_concurrency(concurrency: int) -> int:
+    if concurrency <= 32:
+        return SOCKET_BUF_SIZE
+    if concurrency <= 128:
+        return 512 * 1024
+    return 64 * 1024
+
+
+def _tune_socket_buffers(sock: socket.socket | None, concurrency: int = 1) -> None:
     if sock is None:
         return
+    buf_sz = _socket_buf_for_concurrency(concurrency)
     for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
         try:
-            sock.setsockopt(socket.SOL_SOCKET, opt, SOCKET_BUF_SIZE)
+            sock.setsockopt(socket.SOL_SOCKET, opt, buf_sz)
         except OSError:
             pass
 
@@ -399,6 +426,7 @@ class SinkServer:
         self._tcp_server: asyncio.AbstractServer | None = None
         self._udp_transport: asyncio.DatagramTransport | None = None
         self._tcp_payload = bytes(DEFAULT_TCP_CHUNK_KB * 1024)
+        self._tcp_payload_small = bytes(32 * 1024)
         self._udp_payload = UDP_TAG_DL + bytes(DEFAULT_UDP_PAYLOAD_BYTES - 4)
         self._udp_pushers: dict[tuple[str, int], tuple[float, asyncio.Task]] = {}
         self._stopping = False
@@ -439,16 +467,16 @@ class SinkServer:
             self._udp_pushers.pop(addr, None)
 
     async def _tcp_blast(self, writer: asyncio.StreamWriter, done_ev: asyncio.Event) -> None:
-        payload = self._tcp_payload
-        size = len(payload)
         cnt = 0
         try:
             while not done_ev.is_set() and not self._stopping:
+                high_conc = self.stats.active_tcp_clients > 128
+                payload = self._tcp_payload_small if high_conc else self._tcp_payload
                 writer.write(payload)
                 await writer.drain()
-                self.stats.bytes_sent += size
+                self.stats.bytes_sent += len(payload)
                 cnt += 1
-                if cnt % 8 == 0:
+                if high_conc or (cnt % 8 == 0):
                     await asyncio.sleep(0)
         except (ConnectionResetError, BrokenPipeError, OSError, asyncio.CancelledError):
             pass
@@ -456,7 +484,8 @@ class SinkServer:
     async def _tcp_sink(self, reader: asyncio.StreamReader, done_ev: asyncio.Event) -> None:
         try:
             while not done_ev.is_set() and not self._stopping:
-                data = await reader.read(262144)
+                read_sz = 65536 if self.stats.active_tcp_clients > 128 else 262144
+                data = await reader.read(read_sz)
                 if not data:
                     break
                 self.stats.bytes_received += len(data)
@@ -471,7 +500,7 @@ class SinkServer:
     ) -> None:
         self.stats.active_tcp_clients += 1
         sock = writer.get_extra_info("socket")
-        _tune_socket_buffers(sock)
+        _tune_socket_buffers(sock, concurrency=self.stats.active_tcp_clients)
         if sock is not None:
             try:
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -480,7 +509,7 @@ class SinkServer:
 
         done_ev = asyncio.Event()
         try:
-            first = await asyncio.wait_for(reader.read(1), timeout=5.0)
+            first = await asyncio.wait_for(reader.read(1), timeout=10.0)
             if not first:
                 return
             mode_byte = first[:1]
@@ -511,18 +540,19 @@ class SinkServer:
                 pass
 
     async def start(self) -> None:
+        ensure_fd_limit()
         self._stopping = False
         loop = asyncio.get_running_loop()
         if self.protocol in {"tcp", "both"}:
             self._tcp_server = await asyncio.start_server(
-                self._handle_tcp_client, self.host, self.port
+                self._handle_tcp_client, self.host, self.port, backlog=2048
             )
         if self.protocol in {"udp", "both"}:
             transport, _ = await loop.create_datagram_endpoint(
                 lambda: SinkUDPProtocol(self),
                 local_addr=(self.host, self.port),
             )
-            _tune_socket_buffers(transport.get_extra_info("socket"))
+            _tune_socket_buffers(transport.get_extra_info("socket"), concurrency=1)
             self._udp_transport = transport
 
         if not self.quiet:
@@ -678,6 +708,8 @@ async def _run_tcp_device(
     cfg: RunConfig,
     payload: bytes,
     stop_event: asyncio.Event,
+    conn_sem: asyncio.Semaphore | None = None,
+    go_event: asyncio.Event | None = None,
 ) -> None:
     target_mbps = cfg.resolved_per_device_mbps()
     if cfg.pattern == "idle-keepalive" and target_mbps == 0.0:
@@ -685,20 +717,45 @@ async def _run_tcp_device(
 
     target_bps = (target_mbps * 1_000_000.0) / 8.0 if target_mbps > 0 else 0.0
     unlimited = target_bps <= 0.0
+    yield_every = 1 if cfg.devices > 128 else 8
 
     try:
-        reader, writer = await asyncio.open_connection(cfg.host, cfg.port)
+        if conn_sem is not None:
+            async with conn_sem:
+                if stop_event.is_set():
+                    return
+                reader, writer = await asyncio.open_connection(cfg.host, cfg.port)
+        else:
+            reader, writer = await asyncio.open_connection(cfg.host, cfg.port)
     except OSError:
         device.errors += 1
         return
 
     sock = writer.get_extra_info("socket")
-    _tune_socket_buffers(sock)
+    _tune_socket_buffers(sock, concurrency=cfg.devices)
     if sock is not None:
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
             pass
+
+    device.connected = True
+
+    # 高并发时等所有设备建连完毕后再统一发包，防止先连上的流把后续建连饿死
+    if go_event is not None and not go_event.is_set():
+        done_wait = asyncio.create_task(go_event.wait())
+        stop_wait = asyncio.create_task(stop_event.wait())
+        _, pending = await asyncio.wait({done_wait, stop_wait}, return_when=asyncio.FIRST_COMPLETED)
+        for p in pending:
+            p.cancel()
+        if stop_event.is_set():
+            device.connected = False
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return
 
     mode_tag = {"upload": b"U", "download": b"D", "both": b"B"}.get(cfg.direction, b"B")
     try:
@@ -706,10 +763,9 @@ async def _run_tcp_device(
         await writer.drain()
     except OSError:
         device.errors += 1
+        device.connected = False
         writer.close()
         return
-
-    device.connected = True
 
     async def send_loop() -> None:
         phase_start = time.perf_counter()
@@ -740,7 +796,7 @@ async def _run_tcp_device(
                 phase_bytes += sent
                 if unlimited and cfg.pattern != "idle-keepalive":
                     iter_cnt += 1
-                    if iter_cnt % 8 == 0:
+                    if iter_cnt % yield_every == 0:
                         await asyncio.sleep(0)
                 else:
                     await _pace_sleep(phase_bytes, phase_start, target_bps, stop_event)
@@ -752,7 +808,10 @@ async def _run_tcp_device(
         phase_start = time.perf_counter()
         phase_bytes = 0
         burst_cycle_start = phase_start
-        read_sz = 262144 if unlimited else min(65536, max(4096, len(payload)))
+        if unlimited:
+            read_sz = 65536 if cfg.devices > 128 else 262144
+        else:
+            read_sz = min(65536, max(4096, len(payload)))
         try:
             while not stop_event.is_set():
                 if cfg.pattern == "burst":
@@ -805,6 +864,8 @@ async def _run_udp_device(
     cfg: RunConfig,
     payload: bytes,
     stop_event: asyncio.Event,
+    conn_sem: asyncio.Semaphore | None = None,
+    go_event: asyncio.Event | None = None,
 ) -> None:
     target_mbps = cfg.resolved_per_device_mbps()
     if cfg.pattern == "idle-keepalive" and target_mbps == 0.0:
@@ -812,18 +873,28 @@ async def _run_udp_device(
 
     target_bps = (target_mbps * 1_000_000.0) / 8.0 if target_mbps > 0 else 0.0
     unlimited = target_bps <= 0.0
+    yield_every = 2 if cfg.devices > 128 else 16
     loop = asyncio.get_running_loop()
 
     try:
-        transport, _ = await loop.create_datagram_endpoint(
-            lambda: ClientUDPProtocol(device),
-            remote_addr=(cfg.host, cfg.port),
-        )
+        if conn_sem is not None:
+            async with conn_sem:
+                if stop_event.is_set():
+                    return
+                transport, _ = await loop.create_datagram_endpoint(
+                    lambda: ClientUDPProtocol(device),
+                    remote_addr=(cfg.host, cfg.port),
+                )
+        else:
+            transport, _ = await loop.create_datagram_endpoint(
+                lambda: ClientUDPProtocol(device),
+                remote_addr=(cfg.host, cfg.port),
+            )
     except OSError:
         device.errors += 1
         return
 
-    _tune_socket_buffers(transport.get_extra_info("socket"))
+    _tune_socket_buffers(transport.get_extra_info("socket"), concurrency=cfg.devices)
     device.connected = True
     phase_start = time.perf_counter()
     phase_bytes = 0
@@ -866,7 +937,7 @@ async def _run_udp_device(
                 phase_bytes += sent
                 if unlimited and cfg.pattern != "idle-keepalive":
                     iter_cnt += 1
-                    if iter_cnt % 16 == 0:
+                    if iter_cnt % yield_every == 0:
                         await asyncio.sleep(0)
                 else:
                     await _pace_sleep(phase_bytes, phase_start, target_bps, stop_event)
@@ -940,14 +1011,20 @@ async def run_load_experiment(
         if on_log is not None:
             on_log(msg)
 
+    ensure_fd_limit()
+    cfg.devices = max(1, min(cfg.devices, MAX_DEVICES))
+
     if cfg.protocol == "tcp":
-        payload_size = max(64, cfg.chunk_kb * 1024)
+        eff_chunk_kb = min(cfg.chunk_kb, 32) if cfg.devices > 256 else cfg.chunk_kb
+        payload_size = max(64, eff_chunk_kb * 1024)
     else:
         payload_size = max(64, min(cfg.udp_payload_bytes, 65000))
 
     payload = bytes(payload_size)
     devices = [DeviceStats(device_id=i + 1) for i in range(cfg.devices)]
     stop_event = asyncio.Event()
+    conn_sem = asyncio.Semaphore(128) if cfg.devices > 128 else None
+    go_event = asyncio.Event() if (cfg.protocol == "tcp" and cfg.devices > 32) else None
 
     target_per_dev = cfg.resolved_per_device_mbps()
     dir_cn = {"both": "上传+下载(双向)", "upload": "仅上传", "download": "仅下载"}.get(cfg.direction, cfg.direction)
@@ -958,15 +1035,33 @@ async def run_load_experiment(
         f"[实验开始] 目标={cfg.host}:{cfg.port} | 协议={cfg.protocol.upper()} | 方向={dir_cn} | "
         f"设备数={cfg.devices} | 模式={cfg.pattern} | 目标速率={rate_desc} | 时长={dur_desc}"
     )
+
+    worker_fn = _run_tcp_device if cfg.protocol == "tcp" else _run_udp_device
+    tasks = [
+        asyncio.create_task(worker_fn(dev, cfg, payload, stop_event, conn_sem, go_event))
+        for dev in devices
+    ]
+
+    if go_event is not None:
+        # 最多等待 6 秒让所有高并发 TCP 连接建连就绪，再齐发流量
+        wait_deadline = time.perf_counter() + 6.0
+        while time.perf_counter() < wait_deadline:
+            if external_stop is not None and external_stop.is_set():
+                break
+            ready = sum(1 for d in devices if d.connected or d.errors > 0)
+            if ready >= cfg.devices:
+                break
+            await asyncio.sleep(0.05)
+        go_event.set()
+        ready_ok = sum(1 for d in devices if d.connected)
+        emit(f"[建连就绪] 已完成 {ready_ok}/{cfg.devices} 台模拟设备 TCP 握手，开始统一发包...")
+
     if not quiet:
         print(
             f"{'时间(s)':>7} | {'在线':>5} | {'上传(Mbps)':>10} | {'下载(Mbps)':>10} | "
             f"{'合计(Mbps)':>10} | {'单设备均值':>10} | {'公平性J':>7} | {'错':>3}"
         )
         print("-" * 82)
-
-    worker_fn = _run_tcp_device if cfg.protocol == "tcp" else _run_udp_device
-    tasks = [asyncio.create_task(worker_fn(dev, cfg, payload, stop_event)) for dev in devices]
 
     start_time = time.perf_counter()
     prev_time = start_time

@@ -1,6 +1,6 @@
-# NetLoad Studio v2.0 — 跨平台局域网在线发现 & 上传/下载双向带宽实验台
+# NetLoad Studio v2.1 — 跨平台局域网在线发现 & 上传/下载双向带宽实验台
 
-支持 **Windows + Linux (Manjaro / Arch)**：
+支持 **Windows + Linux (Manjaro / Arch)**，单机最高可模拟 **`1024` 台并发设备**：
 - **打开即在线**：任意局域网设备打开本软件（或运行 `./run_manjaro.sh agent`），会自动在局域网内标记为 **● 在线**，并同时启动双向测试服务端（TCP + UDP `19888`）与自动发现广播（UDP `19889`）。
 - **互可见、一键连接**：所有开启工具的设备会自动出现在左侧 **「🌐 局域网在线设备」** 列表中，单击选中、双击立即开测。
 - **真实占用上传 + 下载双向带宽**：支持 **上传 + 下载（双向全双工）**、**仅上传**、**仅下载** 三种方向，支持 **无上限满载** 与精确限速，实时绘制上传/下载双曲线并计算公平性指数（Jain's Fairness Index）与导出 CSV。
@@ -71,11 +71,11 @@ python3 net_load_study.py agent
 # 2. 扫描当前局域网所有在线设备
 python3 net_load_study.py discover
 
-# 3. 向目标在线设备发起无上限上传+下载双向满载占用（16 并发，持续直到 Ctrl+C）
-python3 net_load_study.py client --host 192.168.1.50 -n 16 --direction both --duration 0
+# 3. 向目标在线设备发起无上限上传+下载双向满载占用（支持 1~1024 并发，持续直到 Ctrl+C）
+python3 net_load_study.py client --host 192.168.1.50 -n 256 --direction both --duration 0
 
-# 4. 设备数阶梯扫描（双向满载并导出 CSV）
-python3 net_load_study.py sweep --host 192.168.1.50 --direction both --device-steps 1,2,4,8,16,32 --duration 15 --csv dual_sweep.csv
+# 4. 设备数阶梯扫描（1~1024 并发满载对比并导出 CSV）
+python3 net_load_study.py sweep --host 192.168.1.50 --direction both --device-steps 1,4,16,64,256,512,1024 --duration 15 --csv dual_sweep.csv
 
 # 5. 本机一键回环测试
 python3 net_load_study.py loopback -n 8 --direction both --duration 10

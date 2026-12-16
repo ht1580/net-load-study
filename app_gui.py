@@ -30,6 +30,7 @@ from net_load_study import (
     DEFAULT_PORT,
     DEFAULT_TCP_CHUNK_KB,
     DEFAULT_UDP_PAYLOAD_BYTES,
+    MAX_DEVICES,
     LanDiscoveryService,
     OnlinePeer,
     RunConfig,
@@ -46,7 +47,7 @@ from net_load_study import (
 
 APP_NAME = "NetLoad Studio"
 APP_SUBTITLE = "局域网多设备发现 · 上传/下载双向带宽占用实验台"
-APP_VERSION = "v2.0"
+APP_VERSION = "v2.1"
 
 FONT_UI = "Microsoft YaHei UI" if sys.platform == "win32" else "Sans"
 FONT_MONO = "Consolas" if sys.platform == "win32" else "Monospace"
@@ -270,7 +271,7 @@ class NetLoadStudioApp:
         self.var_protocol = tk.StringVar(value="tcp")
         self.var_direction = tk.StringVar(value="both")  # both | upload | download
         self.var_devices = tk.IntVar(value=16)
-        self.var_steps = tk.StringVar(value="1,2,4,8,16,32")
+        self.var_steps = tk.StringVar(value="1,4,16,64,256,512,1024")
         self.var_cooldown = tk.StringVar(value="1.5")
         self.var_embedded_srv = tk.BooleanVar(value=False)
 
@@ -682,7 +683,7 @@ class NetLoadStudioApp:
         self.single_dev_frame.pack(fill="x", padx=14, pady=2)
         dev_top = tk.Frame(self.single_dev_frame, bg=C_CARD)
         dev_top.pack(fill="x")
-        tk.Label(dev_top, text="并发连接/模拟设备数:", bg=C_CARD, fg=C_MUTED, font=(FONT_UI, 9)).pack(
+        tk.Label(dev_top, text=f"并发连接/模拟设备数 (1~{MAX_DEVICES}):", bg=C_CARD, fg=C_MUTED, font=(FONT_UI, 9)).pack(
             side="left"
         )
         self.ent_devices = self._styled_entry(dev_top, self.var_devices, width=8)
@@ -691,7 +692,7 @@ class NetLoadStudioApp:
         self.scale_devices = tk.Scale(
             self.single_dev_frame,
             from_=1,
-            to=100,
+            to=MAX_DEVICES,
             orient="horizontal",
             variable=self.var_devices,
             showvalue=False,
@@ -702,7 +703,25 @@ class NetLoadStudioApp:
             highlightthickness=0,
             bd=0,
         )
-        self.scale_devices.pack(fill="x", pady=(2, 4))
+        self.scale_devices.pack(fill="x", pady=(2, 3))
+
+        dev_chips = tk.Frame(self.single_dev_frame, bg=C_CARD)
+        dev_chips.pack(fill="x", pady=(0, 4))
+        for d_cnt in (16, 64, 256, 512, 1024):
+            tk.Button(
+                dev_chips,
+                text=f"{d_cnt}台",
+                command=lambda n=d_cnt: self.var_devices.set(n),
+                bg=C_INPUT,
+                fg=C_GREEN if d_cnt == 1024 else C_CYAN,
+                activebackground=C_CARD_ALT,
+                activeforeground=C_TEXT,
+                relief="flat",
+                cursor="hand2",
+                font=(FONT_MONO, 8, "bold"),
+                padx=7,
+                pady=2,
+            ).pack(side="left", padx=(0, 5))
 
         self.sweep_dev_frame = tk.Frame(self.load_section, bg=C_CARD)
         tk.Label(self.sweep_dev_frame, text="设备阶梯:", bg=C_CARD, fg=C_MUTED, font=(FONT_UI, 9)).grid(
@@ -1299,14 +1318,16 @@ class NetLoadStudioApp:
 
             if mode == "sweep":
                 steps = [int(x.strip()) for x in self.var_steps.get().split(",") if x.strip()]
-                if not steps or any(s <= 0 for s in steps):
-                    raise ValueError("设备阶梯必须为正整数列表，例如 1,2,4,8,16")
+                if not steps or any(s <= 0 or s > MAX_DEVICES for s in steps):
+                    raise ValueError(f"设备阶梯必须为 1~{MAX_DEVICES} 的正整数列表，例如 1,4,16,64,256,1024")
                 if duration <= 0:
                     raise ValueError("阶梯扫描模式下每阶段时长必须大于 0 秒")
                 cooldown = max(0.0, float(self.var_cooldown.get().strip()))
                 devices = steps[0]
             else:
-                devices = max(1, int(self.var_devices.get()))
+                devices = int(self.var_devices.get())
+                if not (1 <= devices <= MAX_DEVICES):
+                    raise ValueError(f"模拟设备数量必须在 1 ~ {MAX_DEVICES} 之间")
                 steps = [devices]
                 cooldown = 0.0
         except ValueError as e:

@@ -51,6 +51,9 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
+# 提升进程最大打开文件数上限，确保 1024 模拟设备并发不触发 Too many open files
+ulimit -n 8192 2>/dev/null || true
+
 check_firewall_notice
 
 # 支持透传参数直接走 CLI（例如 ./run_manjaro.sh agent / server / client ...）
