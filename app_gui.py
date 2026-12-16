@@ -994,6 +994,15 @@ class NetLoadStudioApp:
             self.ui_queue.put(
                 ("log", f"[本机已上线] 双向测试服务端已就绪 0.0.0.0:{DEFAULT_PORT} (TCP+UDP)，局域网其他设备可直接连接本机。")
             )
+            self.ui_queue.put(
+                (
+                    "log",
+                    "[防火墙提示] 若局域网其他设备看不到本机或无法连接，请放行 TCP/UDP 19888（数据传输）与 UDP 19889（在线发现）：\n"
+                    "  • Manjaro (ufw):       sudo ufw allow 19888/tcp && sudo ufw allow 19888/udp && sudo ufw allow 19889/udp\n"
+                    "  • Manjaro (firewalld): sudo firewall-cmd --add-port=19888/tcp --add-port=19888/udp --add-port=19889/udp\n"
+                    "  • Windows (管理员PS):  .\\setup_firewall_windows.ps1",
+                )
+            )
         except OSError as exc:
             self.ui_queue.put(
                 ("log", f"[提示] 端口 {DEFAULT_PORT} 已被占用（可能已运行另一实例），仅启用设备发现：{exc}")

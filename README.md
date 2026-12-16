@@ -33,9 +33,13 @@ sudo pacman -S --needed tk
   ./run_manjaro.sh agent
   ```
 
-> **Manjaro 防火墙放行提示**（如启用了防火墙，需放行测试端口 `19888` 与在线发现广播端口 `19889`）：
-> - `ufw`：`sudo ufw allow 19888/tcp && sudo ufw allow 19888/udp && sudo ufw allow 19889/udp`
-> - `firewalld`：`sudo firewall-cmd --add-port=19888/tcp --add-port=19888/udp --add-port=19889/udp`
+> **防火墙提示（一键部署必看）**：如果 **Manjaro** 或 **Windows** 开启了防火墙，请放行 **TCP/UDP `19888`**（数据传输）和 **UDP `19889`**（局域网在线发现），否则其他设备可能看不到在线状态或无法连接：
+> - **Manjaro (`ufw`)**：`sudo ufw allow 19888/tcp && sudo ufw allow 19888/udp && sudo ufw allow 19889/udp`
+> - **Manjaro (`firewalld`)**：`sudo firewall-cmd --add-port=19888/tcp --add-port=19888/udp --add-port=19889/udp`（持久化可追加 `--permanent && sudo firewall-cmd --reload`）
+> - **Manjaro 一键放行**：`./run_manjaro.sh --setup-firewall`
+> - **Windows（管理员 PowerShell 一键放行）**：`.\setup_firewall_windows.ps1`
+>
+> 完整 Agent 自动部署清单见 [AGENTS.md](AGENTS.md)。
 
 ### 2. 在 Windows 上启动并连接 Manjaro
 

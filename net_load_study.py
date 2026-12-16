@@ -1267,6 +1267,12 @@ async def async_main(args: argparse.Namespace) -> None:
         await discovery.start()
         lan_ips = ", ".join(get_local_lan_ips())
         print(f"[在线广播] 本机 ({socket.gethostname()} · {get_friendly_os_name()}) 已在局域网标记为在线，IP: {lan_ips}:{args.port}")
+        print(
+            f"[防火墙提示] 若局域网其他设备看不到本机或连不上，请放行 TCP/UDP {args.port} 与 UDP {DISCOVERY_PORT}：\n"
+            f"  • Manjaro (ufw):       sudo ufw allow {args.port}/tcp && sudo ufw allow {args.port}/udp && sudo ufw allow {DISCOVERY_PORT}/udp\n"
+            f"  • Manjaro (firewalld): sudo firewall-cmd --add-port={args.port}/tcp --add-port={args.port}/udp --add-port={DISCOVERY_PORT}/udp\n"
+            f"  • Windows (管理员PS):  .\\setup_firewall_windows.ps1"
+        )
         srv = SinkServer(args.host, args.port, args.protocol)
         try:
             await srv.run_forever(interval=args.interval)
@@ -1282,7 +1288,12 @@ async def async_main(args: argparse.Namespace) -> None:
             await asyncio.sleep(args.timeout)
             peers = discovery.get_peers()
             if not peers:
-                print("[扫描结果] 暂未发现其他在线设备（请确认另一台设备已打开本工具且放行 UDP 19889 / TCP 19888）。")
+                print(
+                    "[扫描结果] 暂未发现其他在线设备。请确认另一台设备已开启本工具并放行防火墙：\n"
+                    f"  • Manjaro (ufw):       sudo ufw allow {DEFAULT_PORT}/tcp && sudo ufw allow {DEFAULT_PORT}/udp && sudo ufw allow {DISCOVERY_PORT}/udp\n"
+                    f"  • Manjaro (firewalld): sudo firewall-cmd --add-port={DEFAULT_PORT}/tcp --add-port={DEFAULT_PORT}/udp --add-port={DISCOVERY_PORT}/udp\n"
+                    f"  • Windows (管理员PS):  .\\setup_firewall_windows.ps1"
+                )
             else:
                 print(f"[扫描结果] 发现 {len(peers)} 台在线设备：")
                 for p in peers:
